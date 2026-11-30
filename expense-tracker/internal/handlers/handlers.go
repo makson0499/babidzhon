@@ -1,10 +1,10 @@
 package handlers
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"html/template"
-	"log"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -21,6 +21,10 @@ type ExpenseStore interface {
 	GetByID(userID, id int) (models.Expense, error)
 	Update(e models.Expense) error
 	Delete(userID, id int) error
+
+	SumByCategory(userID int, from, to string) ([]models.CategoryStat, error)
+	SumByMonth(userID, year int) ([]models.MonthStat, error)
+	Years(userID int) ([]int, error)
 }
 
 type CategoryStore interface {
@@ -47,9 +51,11 @@ type Handler struct {
 	templates  map[string]*template.Template
 }
 
+// formData — то, что ввёл пользователь (строками), плюс ошибки по полям.
 type formData struct {
 	Amount, Description, Date string
 	CategoryID                int
+	Errors                    fieldErrors
 }
 
 const dateLayout = "2006-01-02"
@@ -57,7 +63,10 @@ const dateLayout = "2006-01-02"
 func New(expenses ExpenseStore, categories CategoryStore, users UserStore,
 	sessions SessionStore, tmplDir string) (*Handler, error) {
 
-	pages := []string{"expenses.html", "form.html", "about.html", "login.html", "register.html"}
+	pages := []string{
+		"expenses.html", "form.html", "about.html", "login.html", "register.html",
+		"stats.html", "404.html", "500.html",
+	}
 	tm := make(map[string]*template.Template)
 	layout := filepath.Join(tmplDir, "layout.html")
 	for _, p := range pages {
@@ -73,11 +82,11 @@ func New(expenses ExpenseStore, categories CategoryStore, users UserStore,
 	}, nil
 }
 
-// render добавляет в данные шаблона текущего пользователя (для шапки сайта).
+// render сначала рисует страницу в буфер и только потом отправляет её клиенту.
 func (h *Handler) render(w http.ResponseWriter, r *http.Request, status int, page string, data map[string]any) {
 	t, ok := h.templates[page]
 	if !ok {
-		http.Error(w, "шаблон не найден", http.StatusInternalServerError)
+		h.serverError(w, r, fmt.Errorf("шаблон %s не найден", page))
 		return
 	}
 	if data == nil {
@@ -86,29 +95,28 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request, status int, pag
 	if u, ok := UserFromContext(r.Context()); ok {
 		data["User"] = u
 	}
+
+	var buf bytes.Buffer
+	if err := t.ExecuteTemplate(&buf, "layout", data); err != nil {
+		h.serverError(w, r, fmt.Errorf("шаблон %s: %w", page, err))
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
-	if err := t.ExecuteTemplate(w, "layout", data); err != nil {
-		log.Println("ошибка шаблона:", err)
-	}
+	buf.WriteTo(w)
 }
 
 func (h *Handler) renderForm(w http.ResponseWriter, r *http.Request, status int,
-	title, action string, f formData, errMsg string) {
+	title, action string, f formData) {
 
 	cats, err := h.categories.GetAll()
 	if err != nil {
-		serverError(w, err)
+		h.serverError(w, r, err)
 		return
 	}
 	h.render(w, r, status, "form.html", map[string]any{
-		"Title": title, "Action": action, "Form": f, "Error": errMsg, "Categories": cats,
+		"Title": title, "Action": action, "Form": f, "Categories": cats,
 	})
-}
-
-func serverError(w http.ResponseWriter, err error) {
-	log.Println("ошибка:", err)
-	http.Error(w, "внутренняя ошибка сервера", http.StatusInternalServerError)
 }
 
 func parseID(r *http.Request) (int, bool) {
@@ -116,35 +124,34 @@ func parseID(r *http.Request) (int, bool) {
 	return id, err == nil && id > 0
 }
 
+// parseExpense читает форму и проверяет ВСЕ поля.
+// Ошибки ввода попадают в f.Errors, а error возвращается только при сбое базы.
 func (h *Handler) parseExpense(r *http.Request) (models.Expense, formData, error) {
-	catID, _ := strconv.Atoi(r.FormValue("category_id"))
 	f := formData{
 		Amount:      strings.TrimSpace(r.FormValue("amount")),
 		Description: strings.TrimSpace(r.FormValue("description")),
-		Date:        r.FormValue("date"),
-		CategoryID:  catID,
+		Date:        strings.TrimSpace(r.FormValue("date")),
+		Errors:      fieldErrors{},
 	}
-	amount, err := strconv.ParseFloat(strings.Replace(f.Amount, ",", ".", 1), 64)
-	if err != nil || amount <= 0 {
-		return models.Expense{}, f, errors.New("Сумма должна быть положительным числом.")
+
+	amount := validateAmount(f.Amount, f.Errors)
+	validateDescription(f.Description, f.Errors)
+	date := validateDate(f.Date, f.Errors)
+
+	catID, err := strconv.Atoi(r.FormValue("category_id"))
+	if err != nil || catID <= 0 {
+		f.Errors.add("category_id", "Выберите категорию.")
+	} else {
+		f.CategoryID = catID
+		ok, err := h.categories.Exists(catID)
+		if err != nil {
+			return models.Expense{}, f, err
+		}
+		if !ok {
+			f.Errors.add("category_id", "Такой категории не существует.")
+		}
 	}
-	if f.Description == "" {
-		return models.Expense{}, f, errors.New("Описание не может быть пустым.")
-	}
-	date, err := time.Parse(dateLayout, f.Date)
-	if err != nil {
-		return models.Expense{}, f, errors.New("Некорректная дата.")
-	}
-	if catID <= 0 {
-		return models.Expense{}, f, errors.New("Выберите категорию.")
-	}
-	ok, err := h.categories.Exists(catID)
-	if err != nil {
-		return models.Expense{}, f, err
-	}
-	if !ok {
-		return models.Expense{}, f, errors.New("Такой категории не существует.")
-	}
+
 	return models.Expense{
 		UserID:      currentUserID(r),
 		Amount:      amount,
@@ -202,12 +209,12 @@ func (h *Handler) ListExpenses(w http.ResponseWriter, r *http.Request) {
 
 	list, err := h.expenses.GetAll(filter)
 	if err != nil {
-		serverError(w, err)
+		h.serverError(w, r, err)
 		return
 	}
 	cats, err := h.categories.GetAll()
 	if err != nil {
-		serverError(w, err)
+		h.serverError(w, r, err)
 		return
 	}
 
@@ -228,34 +235,39 @@ func (h *Handler) ListExpenses(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) NewExpenseForm(w http.ResponseWriter, r *http.Request) {
 	h.renderForm(w, r, http.StatusOK, "Новая трата", "/expenses",
-		formData{Date: time.Now().Format(dateLayout)}, "")
+		formData{Date: time.Now().Format(dateLayout)})
 }
 
 func (h *Handler) CreateExpense(w http.ResponseWriter, r *http.Request) {
 	e, f, err := h.parseExpense(r)
 	if err != nil {
-		h.renderForm(w, r, http.StatusBadRequest, "Новая трата", "/expenses", f, err.Error())
+		h.serverError(w, r, err)
+		return
+	}
+	if f.Errors.hasAny() {
+		// ошибка ввода: форма с введёнными данными и сообщениями, без redirect
+		h.renderForm(w, r, http.StatusUnprocessableEntity, "Новая трата", "/expenses", f)
 		return
 	}
 	if _, err := h.expenses.Create(e); err != nil {
-		serverError(w, err)
+		h.serverError(w, r, err)
 		return
 	}
-	http.Redirect(w, r, "/expenses", http.StatusSeeOther)
+	http.Redirect(w, r, "/expenses", http.StatusSeeOther) // успех: PRG
 }
 
 func (h *Handler) EditExpenseForm(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseID(r)
 	if !ok {
-		http.NotFound(w, r)
+		h.notFound(w, r)
 		return
 	}
 	e, err := h.expenses.GetByID(currentUserID(r), id)
 	if errors.Is(err, storage.ErrNotFound) {
-		http.NotFound(w, r) // чужая трата выглядит как несуществующая
+		h.notFound(w, r)
 		return
 	} else if err != nil {
-		serverError(w, err)
+		h.serverError(w, r, err)
 		return
 	}
 	h.renderForm(w, r, http.StatusOK, "Редактирование траты", fmt.Sprintf("/expenses/%d/edit", id),
@@ -264,27 +276,31 @@ func (h *Handler) EditExpenseForm(w http.ResponseWriter, r *http.Request) {
 			Description: e.Description,
 			Date:        e.Date.Format(dateLayout),
 			CategoryID:  e.CategoryID,
-		}, "")
+		})
 }
 
 func (h *Handler) UpdateExpense(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseID(r)
 	if !ok {
-		http.NotFound(w, r)
+		h.notFound(w, r)
 		return
 	}
-	action := fmt.Sprintf("/expenses/%d/edit", id)
 	e, f, err := h.parseExpense(r)
 	if err != nil {
-		h.renderForm(w, r, http.StatusBadRequest, "Редактирование траты", action, f, err.Error())
+		h.serverError(w, r, err)
+		return
+	}
+	if f.Errors.hasAny() {
+		h.renderForm(w, r, http.StatusUnprocessableEntity, "Редактирование траты",
+			fmt.Sprintf("/expenses/%d/edit", id), f)
 		return
 	}
 	e.ID = id
 	if err := h.expenses.Update(e); errors.Is(err, storage.ErrNotFound) {
-		http.NotFound(w, r)
+		h.notFound(w, r)
 		return
 	} else if err != nil {
-		serverError(w, err)
+		h.serverError(w, r, err)
 		return
 	}
 	http.Redirect(w, r, "/expenses", http.StatusSeeOther)
@@ -293,14 +309,14 @@ func (h *Handler) UpdateExpense(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) DeleteExpense(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseID(r)
 	if !ok {
-		http.NotFound(w, r)
+		h.notFound(w, r)
 		return
 	}
 	if err := h.expenses.Delete(currentUserID(r), id); errors.Is(err, storage.ErrNotFound) {
-		http.NotFound(w, r)
+		h.notFound(w, r)
 		return
 	} else if err != nil {
-		serverError(w, err)
+		h.serverError(w, r, err)
 		return
 	}
 	http.Redirect(w, r, "/expenses", http.StatusSeeOther)
@@ -312,4 +328,11 @@ func (h *Handler) About(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) Ping(w http.ResponseWriter, r *http.Request) {
 	w.Write([]byte("pong"))
+}
+
+// DebugPanic — ТОЛЬКО для проверки Recover. Перед сдачей проекта маршрут убрать
+// (на этапе 8 его можно включать переменной окружения).
+func (h *Handler) DebugPanic(w http.ResponseWriter, r *http.Request) {
+	var m map[string]int
+	m["boom"] = 1 // запись в nil-map → настоящая runtime-паника
 }

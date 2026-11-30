@@ -1,0 +1,37 @@
+{{define "content"}}
+<h2>Статистика</h2>
+
+<section class="stat-block">
+  <h3>По категориям</h3>
+  <form id="category-filter" class="filters">
+    <label>С <input type="date" name="from"></label>
+    <label>По <input type="date" name="to"></label>
+    <button type="submit">Показать</button>
+    <button type="button" id="category-reset" class="secondary">Весь период</button>
+  </form>
+  <p class="error" id="category-error" hidden></p>
+  <p class="stat-total" id="category-total"></p>
+  <div class="chart-box" id="category-box"><canvas id="category-chart"></canvas></div>
+  <p class="empty" id="category-empty" hidden>Нет трат за выбранный период.</p>
+</section>
+
+<section class="stat-block">
+  <h3>По месяцам</h3>
+  <form id="month-filter" class="filters">
+    <label>Год
+      <select name="year">
+        {{range .Years}}
+        <option value="{{.}}" {{if eq . $.Year}}selected{{end}}>{{.}}</option>
+        {{end}}
+      </select>
+    </label>
+  </form>
+  <p class="error" id="month-error" hidden></p>
+  <p class="stat-total" id="month-total"></p>
+  <div class="chart-box"><canvas id="month-chart"></canvas></div>
+</section>
+
+<!-- Chart.js из CDN: без сборки фронтенда, просто тег script -->
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<script src="/static/stats.js"></script>
+{{end}}

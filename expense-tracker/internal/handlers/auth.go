@@ -86,7 +86,7 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
-		serverError(w, err)
+		h.serverError(w, r, err)
 		return
 	}
 
@@ -95,13 +95,13 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 		fail("Пользователь с таким email уже зарегистрирован.")
 		return
 	} else if err != nil {
-		serverError(w, err)
+		h.serverError(w, r, err)
 		return
 	}
 
 	// сразу после регистрации пользователь становится вошедшим
 	if err := h.startSession(w, userID); err != nil {
-		serverError(w, err)
+		h.serverError(w, r, err)
 		return
 	}
 	http.Redirect(w, r, "/expenses", http.StatusSeeOther)
@@ -135,7 +135,7 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		fail()
 		return
 	} else if err != nil {
-		serverError(w, err)
+		h.serverError(w, r, err)
 		return
 	}
 
@@ -149,7 +149,7 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		_ = h.sessions.Delete(c.Value)
 	}
 	if err := h.startSession(w, u.ID); err != nil {
-		serverError(w, err)
+		h.serverError(w, r, err)
 		return
 	}
 	http.Redirect(w, r, "/expenses", http.StatusSeeOther)

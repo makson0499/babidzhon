@@ -25,7 +25,6 @@ func main() {
 	userRepo := storage.NewUserRepository(db)
 	sessionRepo := storage.NewSessionRepository(db)
 
-	// фоновая очистка просроченных сессий: сразу при старте и потом раз в час
 	go func() {
 		for {
 			if n, err := sessionRepo.DeleteExpired(); err != nil {
@@ -55,7 +54,7 @@ func main() {
 	mux.HandleFunc("POST /login", h.Login)
 	mux.HandleFunc("POST /logout", h.Logout)
 
-	// закрытые маршруты: только для вошедших
+	// траты
 	mux.Handle("GET /expenses", h.RequireAuth(h.ListExpenses))
 	mux.Handle("GET /expenses/new", h.RequireAuth(h.NewExpenseForm))
 	mux.Handle("POST /expenses", h.RequireAuth(h.CreateExpense))
@@ -63,8 +62,21 @@ func main() {
 	mux.Handle("POST /expenses/{id}/edit", h.RequireAuth(h.UpdateExpense))
 	mux.Handle("POST /expenses/{id}/delete", h.RequireAuth(h.DeleteExpense))
 
-	// цепочка: запрос → LoadUser → mux (маршрутизация) → RequireAuth → обработчик
-	handler := h.LoadUser(mux)
+	// статистика
+	mux.Handle("GET /stats", h.RequireAuth(h.StatsPage))
+	mux.Handle("GET /api/stats/by-category", h.RequireAuthAPI(h.APIStatsByCategory))
+	mux.Handle("GET /api/stats/by-month", h.RequireAuthAPI(h.APIStatsByMonth))
+
+	// ВРЕМЕННО: проверка recover. Перед сдачей удалить.
+	mux.HandleFunc("GET /debug/panic", h.DebugPanic)
+
+	// Цепочка middleware (снаружи внутрь):
+	// Logging → Recover → LoadUser → NotFoundPages → mux → [RequireAuth] → обработчик
+	var handler http.Handler = mux
+	handler = h.NotFoundPages(handler)
+	handler = h.LoadUser(handler)
+	handler = h.Recover(handler)
+	handler = handlers.Logging(handler)
 
 	log.Println("Сервер запущен на http://localhost:8080")
 	log.Fatal(http.ListenAndServe(":8080", handler))
